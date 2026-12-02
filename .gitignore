@@ -1,0 +1,7 @@
+# build output (published as a GitHub Release instead)
+*.exe
+# runtime log
+*.log
+*.log.old
+# icon preview written by make-icon.ps1
+src/icon-preview.png
