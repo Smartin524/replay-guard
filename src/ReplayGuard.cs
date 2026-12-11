@@ -41,7 +41,8 @@ namespace ReplayGuard
     {
         public ReplayState State;
         public string Reason;
-        public bool Busy, AppleMusicPaused;
+        public bool Busy;
+        public string PauseReason;     // why pulling is paused (Apple Music, an AI agent using the computer...), or null
         public DateTime StartedAt, LastCheck, NextTry;
         public int Version;
         public List<LogEntry> Entries;
@@ -124,6 +125,7 @@ namespace ReplayGuard
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
         [DllImport("user32.dll")] static extern bool GetWindowDisplayAffinity(IntPtr h, out uint a);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
 
         public static List<string> FindProcessNames()
         {
@@ -132,7 +134,8 @@ namespace ReplayGuard
             EnumWindows(delegate (IntPtr h, IntPtr l)
             {
                 uint a, p;
-                if (GetWindowDisplayAffinity(h, out a) && a != 0)
+                // Hidden ones don't stop NVIDIA (e.g. ChatGPT keeps its agent overlay hidden when idle)
+                if (IsWindowVisible(h) && GetWindowDisplayAffinity(h, out a) && a != 0)
                 {
                     GetWindowThreadProcessId(h, out p);
                     if (p != self && !pids.Contains(p)) pids.Add(p);
@@ -168,6 +171,7 @@ namespace ReplayGuard
         {
             string n = proc.ToLowerInvariant();
             if (n.StartsWith("codex-computer-use")) return "ChatGPT 电脑操控";
+            if (n == "claude") return "Claude 电脑操控";
             if (n == "applemusic") return "Apple Music";
             if (n == "chrome") return "Chrome 视频";
             if (n == "msedge") return "Edge 视频";
@@ -203,7 +207,8 @@ namespace ReplayGuard
 
         ReplayState state = ReplayState.Unknown;
         string reason = "尚未检查";
-        bool busy, forceNow, offLogged, appleMusicPaused;
+        bool busy, forceNow, offLogged;
+        string pauseReason;
         int offStreak, failures, version;
         DateTime startedAt = DateTime.Now, lastCheck = DateTime.MinValue, nextTry = DateTime.MinValue;
         string blocker, heldBy;
@@ -233,8 +238,8 @@ namespace ReplayGuard
         public void LoadAndProbe()
         {
             LoadLog();
-            appleMusicPaused = IsAppleMusicRunning();
-            if (Probe() == ReplayState.Off && !appleMusicPaused)
+            pauseReason = DetectPause();
+            if (Probe() == ReplayState.Off && pauseReason == null)
             {
                 NvLogInfo nv = NvLog.Read();
                 List<string> sus = CaptureBlockers.FindProcessNames();
@@ -253,7 +258,7 @@ namespace ReplayGuard
             {
                 Status s = new Status();
                 s.State = state; s.Reason = reason; s.Busy = busy;
-                s.AppleMusicPaused = appleMusicPaused;
+                s.PauseReason = pauseReason;
                 s.StartedAt = startedAt; s.LastCheck = lastCheck; s.NextTry = nextTry;
                 s.Version = version;
                 s.Blocker = blocker; s.BlockerConfirmed = blockerConfirmed;
@@ -302,7 +307,7 @@ namespace ReplayGuard
         void Tick(bool force)
         {
             ReplayState s = Probe();
-            bool paused = UpdateAppleMusicPause(IsAppleMusicRunning());
+            bool paused = UpdatePause(DetectPause());
             if (s == ReplayState.Unknown) { lock (sync) offStreak = 0; return; }
 
             if (s == ReplayState.On)
@@ -385,12 +390,25 @@ namespace ReplayGuard
             return processes.Length > 0;
         }
 
-        bool UpdateAppleMusicPause(bool running)
+        // Don't press any keys while Apple Music runs, or while some program has a window that
+        // forbids screen capture (an AI agent using the computer shows one): NVIDIA can't record
+        // then anyway, and a simulated hotkey could land in the middle of the agent's work.
+        static string DetectPause()
         {
+            if (IsAppleMusicRunning()) return "Apple Music";
+            List<string> names = new List<string>();
+            foreach (string p in CaptureBlockers.FindProcessNames()) names.Add(CaptureBlockers.Friendly(p));
+            return names.Count > 0 ? string.Join("、", names.ToArray()) : null;
+        }
+
+        bool UpdatePause(string reason)
+        {
+            string old;
             lock (sync)
             {
-                if (appleMusicPaused == running) return running;
-                appleMusicPaused = running;
+                if (pauseReason == reason) return reason != null;
+                old = pauseReason;
+                pauseReason = reason;
                 offStreak = 0;
                 failures = 0;
                 nextTry = DateTime.MinValue;
@@ -399,8 +417,9 @@ namespace ReplayGuard
                 heldBy = null;
                 heldSince = DateTime.MinValue;
             }
-            Add(running ? "PAUSED" : "RESUMED", running ? "Apple Music 正在运行" : "Apple Music 已退出");
-            return running;
+            if (reason != null) Add("PAUSED", reason);
+            else Add("RESUMED", old + " 已退出");
+            return reason != null;
         }
 
         // Presses the toggle so that NVIDIA's switch ends up ON, then checks whether recording started.
@@ -430,7 +449,7 @@ namespace ReplayGuard
                 lock (sync) { busy = false; }
                 Raise();
             }
-            if (UpdateAppleMusicPause(IsAppleMusicRunning())) return;
+            if (UpdatePause(DetectPause())) return;
             ReplayState s = Probe();
 
             if (s == ReplayState.On)
@@ -497,7 +516,7 @@ namespace ReplayGuard
 
         bool SendChord(byte[] keys)
         {
-            if (UpdateAppleMusicPause(IsAppleMusicRunning())) return false;
+            if (UpdatePause(DetectPause())) return false;
             foreach (byte k in keys) { Native.keybd_event(k, 0, 0, UIntPtr.Zero); Thread.Sleep(30); }
             Thread.Sleep(60);
             for (int i = keys.Length - 1; i >= 0; i--) { Native.keybd_event(keys[i], 0, 2, UIntPtr.Zero); Thread.Sleep(30); }
@@ -791,15 +810,15 @@ namespace ReplayGuard
             else { stateText = "即时回放：状态未知"; c = CUnknown; }
 
             List<string> sub = new List<string>();
-            if (s.AppleMusicPaused)
-                sub.Add("Apple Music 正在运行，已暂停自动拉起");
+            if (s.PauseReason != null)
+                sub.Add(s.PauseReason + " 运行中，暂停拉起");
             else if (s.State == ReplayState.Off && s.Blocker != null && !s.Busy)
                 sub.Add("阻止者：" + s.Blocker);
             else if (s.State == ReplayState.Unknown && s.Reason != null)
                 sub.Add(s.Reason);
             else
                 sub.Add("守护已运行 " + FormatSpan(now - s.StartedAt));
-            if (s.State == ReplayState.Off && !s.Busy && !s.AppleMusicPaused && s.NextTry > now)
+            if (s.State == ReplayState.Off && !s.Busy && s.PauseReason == null && s.NextTry > now)
                 sub.Add(s.NextTry.ToString("HH:mm") + " 重试");
             if (s.LastCheck != DateTime.MinValue) sub.Add(s.LastCheck.ToString("HH:mm:ss") + " 检查");
             string subText = string.Join("  ·  ", sub.ToArray());
@@ -907,7 +926,7 @@ namespace ReplayGuard
         {
             if (tray == null) return;
             ReplayState st = s.Busy ? ReplayState.Off : s.State;
-            string tip = Program.AppName + " · " + (s.AppleMusicPaused ? "Apple Music 运行中，已暂停拉起" :
+            string tip = Program.AppName + " · " + (s.PauseReason != null ? "已暂停拉起" :
                          st == ReplayState.On ? "即时回放已开启" :
                          st == ReplayState.Off ? (s.Blocker != null ? "即时回放被阻止" : "即时回放已关闭") : "状态未知");
             if (tray.Text != tip) tray.Text = tip;
