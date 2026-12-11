@@ -80,9 +80,4 @@ for ($i = 0; $i -lt $sizes.Count; $i++) {
 }
 foreach ($img in $images) { $bw.Write($img) }
 $bw.Close()
-
-# Preview PNG for checking
-$prev = New-IconBitmap 256
-$prev.Save((Join-Path (Split-Path $Out) 'icon-preview.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-$prev.Dispose()
 "icon written: $Out"
